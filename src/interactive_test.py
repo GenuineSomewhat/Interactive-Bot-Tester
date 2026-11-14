@@ -1070,6 +1070,26 @@ class InteractiveTester:
         # Patch admin checks to allow testing
         self._patch_admin_checks()
 
+        # Prevent destructive lifecycle actions during interactive testing.
+        # Commands like !update/!restart can call _spawn_updater and then sys.exit(0);
+        # in tester mode we capture intent without launching real updater processes.
+        if hasattr(self.bot_module, "_spawn_updater"):
+            def fake_spawn_updater(skip_git=False, reason="update", send_message_flag=True):
+                print(
+                    "[PATCH DEBUG] Intercepted _spawn_updater "
+                    f"(skip_git={skip_git}, reason={reason}, send_message_flag={send_message_flag})"
+                )
+                tester.message_responses.append(
+                    {
+                        "text": (
+                            "🧪 Tester intercepted updater spawn: "
+                            f"reason={reason}, skip_git={bool(skip_git)}"
+                        )
+                    }
+                )
+
+            self.bot_module._spawn_updater = fake_spawn_updater
+
         # Patch bot name changes so GUI can reflect !botname/!resetname immediately.
         if hasattr(self.bot_module, 'set_bot_name') and callable(self.bot_module.set_bot_name):
             original_set_bot_name = self.bot_module.set_bot_name
@@ -1575,6 +1595,17 @@ class InteractiveTester:
 
                 if (not is_async_game_cmd) and elapsed >= min_wait and idle_elapsed >= idle_window:
                     break
+        except SystemExit as e:
+            code = e.code if isinstance(e.code, int) else 0
+            print(f"[TESTER] Caught SystemExit({code}) from bot webhook; continuing test harness.")
+            local_responses.append(
+                {
+                    "text": (
+                        "🧪 Bot requested process exit "
+                        f"(SystemExit {code}) — intercepted by tester."
+                    )
+                }
+            )
         except Exception as e:
             print(f"[ERROR] Webhook post failed: {e}")
         
