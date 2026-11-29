@@ -111,6 +111,9 @@ class BotTestTab:
         self.attached_image_path = None  # Path to attached image/patch file
         self.current_viewer_mode = "admin"  # admin, user, system, custom
         self.current_viewer_user_id = "admin_test_123"
+        self.loading_indicator_active = False
+        self.loading_indicator_message = ""
+        self.loading_indicator_frame = 0
         
         # Create tab frame (for notebook)
         self.frame = ttk.Frame(notebook)
@@ -155,16 +158,69 @@ class BotTestTab:
         
         # Parameters
         padding = 12
-        line_height = 14
         max_width = 350 if not is_system else 300
         border_radius = 15
-        
-        # Split text into lines for sizing
-        lines = text.split('\n')
-        
-        # Calculate size
-        bubble_width = min(max(len(line) * 8 for line in lines) + padding * 2, max_width)
-        bubble_height = len(lines) * line_height + padding * 2
+
+        # Build wrapped lines based on measured pixel width to prevent clipping.
+        max_text_width = max_width - (padding * 2)
+        measurer = ImageDraw.Draw(Image.new('RGB', (1, 1), '#ffffff'))
+
+        def _text_width(value):
+            if not value:
+                return 0
+            left, top, right, bottom = measurer.textbbox((0, 0), value)
+            return right - left
+
+        def _wrap_line(raw_line):
+            if raw_line == "":
+                return [""]
+
+            wrapped = []
+            words = raw_line.split(" ")
+            current = ""
+
+            for word in words:
+                candidate = word if not current else f"{current} {word}"
+                if _text_width(candidate) <= max_text_width:
+                    current = candidate
+                    continue
+
+                if current:
+                    wrapped.append(current)
+                    current = ""
+
+                if _text_width(word) <= max_text_width:
+                    current = word
+                    continue
+
+                # Hard-wrap very long unbroken words
+                chunk = ""
+                for char in word:
+                    trial = f"{chunk}{char}"
+                    if _text_width(trial) <= max_text_width or not chunk:
+                        chunk = trial
+                    else:
+                        wrapped.append(chunk)
+                        chunk = char
+                current = chunk
+
+            if current:
+                wrapped.append(current)
+
+            return wrapped or [""]
+
+        lines = []
+        for raw in text.split('\n'):
+            lines.extend(_wrap_line(raw))
+
+        if not lines:
+            lines = [""]
+
+        left, top, right, bottom = measurer.textbbox((0, 0), "Ag")
+        line_height = max(14, (bottom - top) + 3)
+        max_line_width = max(_text_width(line) for line in lines)
+        bubble_width = min(max_line_width + (padding * 2), max_width)
+        bubble_height = (len(lines) * line_height) + (padding * 2)
         
         # Create image with white background
         img = Image.new('RGB', (bubble_width, bubble_height), '#ffffff')
@@ -372,8 +428,10 @@ class BotTestTab:
                     # Create bubble on main thread
                     self._create_message_bubble(text, is_bot=is_bot, user_role=user_role, mention_hit=mention_hit)
                     
-                    # Scroll to bottom
-                    self.chat_canvas.yview_moveto(1.0)
+                    # Scroll to bottom after layout settles.
+                    self.chat_frame.update_idletasks()
+                    self.chat_canvas.configure(scrollregion=self.chat_canvas.bbox("all"))
+                    self.chat_canvas.after_idle(lambda: self.chat_canvas.yview_moveto(1.0))
                 except Exception as e:
                     print(f"[DEBUG] Error in GUI update: {e}")
             
@@ -431,6 +489,8 @@ class SimpleBotTesterGUI:
         self.tabs = []  # List of BotTestTab objects
         self.terminal_widget = None  # Will be set in setup_ui
         self.original_stdout = sys.stdout
+        self._spinner_frames = ["|", "/", "-", "\\"]
+        self._loading_spinner_job = None
         
         print("[GUI INIT] Starting UI setup...")
         try:
@@ -650,6 +710,10 @@ class SimpleBotTesterGUI:
             self.terminal_widget.delete("1.0", tk.END)
             if content:
                 self.terminal_widget.insert(tk.END, content)
+            if self.current_tab and self.current_tab.loading_indicator_active:
+                frame = self._spinner_frames[self.current_tab.loading_indicator_frame]
+                message = self.current_tab.loading_indicator_message or "Loading..."
+                self.terminal_widget.insert(tk.END, f"\n[{frame}] {message}")
             self.terminal_widget.see(tk.END)
             self.terminal_widget.config(state=tk.DISABLED)
         except Exception as exc:
@@ -657,6 +721,49 @@ class SimpleBotTesterGUI:
                 print(f"[TERMINAL REFRESH ERROR] {exc}")
             except Exception:
                 pass
+
+    def _ensure_loading_spinner(self):
+        """Start spinner loop if any tab has an active loading indicator."""
+        if self._loading_spinner_job is None:
+            self._loading_spinner_job = self.root.after(120, self._tick_loading_spinner)
+
+    def _tick_loading_spinner(self):
+        """Advance loading spinner frames and refresh active tab terminal."""
+        active_tabs = [tab for tab in self.tabs if tab.loading_indicator_active]
+        if not active_tabs:
+            self._loading_spinner_job = None
+            return
+
+        for tab in active_tabs:
+            tab.loading_indicator_frame = (tab.loading_indicator_frame + 1) % len(self._spinner_frames)
+
+        if self.current_tab and self.current_tab.loading_indicator_active:
+            self._refresh_terminal_for_current_tab()
+
+        self._loading_spinner_job = self.root.after(120, self._tick_loading_spinner)
+
+    def _start_tab_loading_indicator(self, tab, message):
+        """Enable animated loading indicator in terminal for the given tab."""
+        if not tab:
+            return
+        tab.loading_indicator_active = True
+        tab.loading_indicator_message = message
+        tab.loading_indicator_frame = 0
+        if self.current_tab is tab:
+            self._refresh_terminal_for_current_tab()
+        self._ensure_loading_spinner()
+
+    def _stop_tab_loading_indicator(self, tab, final_message=None):
+        """Disable animated loading indicator and optionally append a terminal log line."""
+        if not tab:
+            return
+        tab.loading_indicator_active = False
+        tab.loading_indicator_message = ""
+        tab.loading_indicator_frame = 0
+        if final_message:
+            tab.terminal_buffer.append(f"[LOAD] {final_message}\n")
+        if self.current_tab is tab:
+            self._refresh_terminal_for_current_tab()
     
     def _on_notebook_click(self, event):
         """Handle clicks on notebook tabs - detect close button clicks."""
@@ -829,15 +936,18 @@ class SimpleBotTesterGUI:
         
         self.load_bot_from_path(bot_path)
     
-    def _load_bot_thread(self, bot_path):
+    def _load_bot_thread(self, bot_path, target_tab):
         """Background thread to load bot without freezing GUI."""
         import signal
         import threading
+
+        self.root.after(0, self._start_tab_loading_indicator, target_tab, "Loading bot (installing requirements + initializing addon system)...")
         
         def load_with_timeout():
             try:
                 # Display loading message
-                self.current_tab.display_message("[INFO] Loading bot (installing requirements + initializing addon system)...", is_bot=True)
+                if target_tab:
+                    target_tab.display_message("[INFO] Loading bot (installing requirements + initializing addon system)...", is_bot=True)
                 
                 # Load bot in background with a timeout
                 print("[LOAD] Starting bot load with 60-second timeout (addon system + dependencies)...")
@@ -845,10 +955,10 @@ class SimpleBotTesterGUI:
                 print("[LOAD] Bot loaded successfully")
                 
                 # Update GUI from main thread
-                self.root.after(0, self._bot_load_success, bot_path, tester)
+                self.root.after(0, self._bot_load_success, target_tab, bot_path, tester)
             except Exception as e:
                 print(f"[LOAD] Exception during bot load: {e}")
-                self.root.after(0, self._bot_load_failed, e)
+                self.root.after(0, self._bot_load_failed, target_tab, e)
         
         # Start load in a way that allows timeout
         load_thread = threading.Thread(target=load_with_timeout, daemon=True)
@@ -861,40 +971,46 @@ class SimpleBotTesterGUI:
         
         if load_thread.is_alive():
             print("[LOAD] Bot load timed out after 60 seconds")
-            self.root.after(0, self._bot_load_failed, RuntimeError(
+            self.root.after(0, self._bot_load_failed, target_tab, RuntimeError(
                 "Bot module load timed out after 60 seconds. "
                 "The bot may have blocking imports, addon initialization, or network operations at module level. "
                 "Check that TESTING_MODE is properly set in the bot's environment."
             ))
     
-    def _bot_load_success(self, bot_path, tester):
+    def _bot_load_success(self, target_tab, bot_path, tester):
         """Callback when bot loads successfully."""
-        if not self.current_tab:
+        if not target_tab:
             return
-        
-        self.current_tab.tester = tester
-        self.current_tab.bot_path = bot_path
-        self.current_tab.bot_display_name = self._read_bot_display_name(bot_path)
-        self.current_tab.update_tab_title()
-        self.status_label.config(text=f"Bot loaded: {self.current_tab.bot_display_name}")
+        self._stop_tab_loading_indicator(target_tab, "Bot load completed")
+
+        target_tab.tester = tester
+        target_tab.bot_path = bot_path
+        target_tab.bot_display_name = self._read_bot_display_name(bot_path)
+        target_tab.update_tab_title()
+        if self.current_tab is target_tab:
+            self.status_label.config(text=f"Bot loaded: {target_tab.bot_display_name}")
         
         try:
-            self.current_tab.display_message(f"[SUCCESS] Bot loaded from {bot_path}", is_bot=True)
-            self.current_tab.display_message(f"Webhook route: {self.current_tab.tester.webhook_route}", is_bot=True)
+            target_tab.display_message(f"[SUCCESS] Bot loaded from {bot_path}", is_bot=True)
+            target_tab.display_message(f"Webhook route: {target_tab.tester.webhook_route}", is_bot=True)
         except:
             print("[DEBUG] Could not display success messages")
 
-        self._refresh_terminal_for_current_tab()
+        if self.current_tab is target_tab:
+            self._refresh_terminal_for_current_tab()
         
         self.input_field.focus()
-        self.current_tab.photo_images = []  # Clear cached images
+        target_tab.photo_images = []  # Clear cached images
     
-    def _bot_load_failed(self, error):
+    def _bot_load_failed(self, target_tab, error):
         """Callback when bot load fails."""
-        self.status_label.config(text="Failed to load bot")
+        self._stop_tab_loading_indicator(target_tab, "Bot load failed")
+        if self.current_tab is target_tab:
+            self.status_label.config(text="Failed to load bot")
         try:
-            self.current_tab.display_message(f"[ERROR] Failed to load bot: {error}", is_bot=True)
-            self.current_tab.display_message(traceback.format_exc(), is_bot=True)
+            if target_tab:
+                target_tab.display_message(f"[ERROR] Failed to load bot: {error}", is_bot=True)
+                target_tab.display_message(traceback.format_exc(), is_bot=True)
         except:
             print(f"[ERROR] Failed to load bot: {error}")
             traceback.print_exc()
@@ -903,12 +1019,13 @@ class SimpleBotTesterGUI:
         """Load a bot from a given path (in background thread)."""
         if not self.current_tab:
             return
-        
+        target_tab = self.current_tab
+
         # Clear the text area when loading a new bot
-        self.current_tab.clear_display()
+        target_tab.clear_display()
         
         # Start loading in background thread
-        load_thread = Thread(target=self._load_bot_thread, args=(bot_path,), daemon=True)
+        load_thread = Thread(target=self._load_bot_thread, args=(bot_path, target_tab), daemon=True)
         load_thread.start()
     
     def send_message(self):
