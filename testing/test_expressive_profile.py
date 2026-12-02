@@ -130,6 +130,35 @@ class ExpressiveCaptureTests(unittest.TestCase):
         self.assertEqual(self.tester.message_responses, [{"text": "Raw reply"}])
         self.assertEqual(self.notifications, [])
 
+    def test_user_account_profile_updates_are_mocked_and_tracked(self):
+        def set_avatar(url):
+            response = requests.post(
+                "https://api.groupme.com/v3/users/update", json={"avatar_url": url},
+            )
+            return response.status_code == 200, url
+        self.bot.set_bot_avatar = set_avatar
+        self.tester._apply_patches()
+        self.assertTrue(self.bot.send_message("User-mode reply"))
+        with Image.open(self.tester.bot_display_pfp) as image:
+            self.assertEqual(image.n_frames, 2)
+
+    def test_user_group_api_capture_preserves_attachments_without_duplicate_notification(self):
+        hosted = self.bot.upload_image_to_groupme(self.profile.read_bytes(), "image/gif")
+        attachments = [{"type": "image", "url": hosted}]
+        response = requests.post(
+            "https://api.groupme.com/v3/groups/main/messages",
+            json={"message": {"text": "User-mode raw reply", "attachments": attachments}},
+        )
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(self.tester.message_responses, [
+            {"text": "User-mode raw reply", "attachments": [{
+                "type": "image", "url": self.tester._uploaded_image_url_to_local_path[hosted],
+                "is_local_file": True,
+            }]},
+        ])
+        self.assertEqual(attachments[0]["url"], hosted)
+        self.assertEqual(self.notifications, [])
+
 
 class AnimatedProfileTests(unittest.TestCase):
     def setUp(self):

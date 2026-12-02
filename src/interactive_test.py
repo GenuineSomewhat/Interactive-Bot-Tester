@@ -661,13 +661,24 @@ class InteractiveTester:
                     callback(msg_text)
                 except Exception:
                     _logger.error("Bot reply hook failed after the reply was captured", exc_info=True)
+
+        def localize_attachments(attachments):
+            captured = []
+            for attachment in attachments:
+                attachment = dict(attachment)
+                if attachment.get("type") == "image":
+                    path = tester._uploaded_image_url_to_local_path.get(attachment.get("url"))
+                    if path:
+                        attachment.update(url=path, is_local_file=True)
+                captured.append(attachment)
+            return captured
         
         def capture_message(msg_text, **kwargs):
             """Capture text messages."""
             try:
                 tester.sent_messages.append(msg_text)
                 response = {"text": msg_text}
-                attachments = []
+                attachments = list(kwargs.get("attachments") or [])
                 image_url = kwargs.get('image_url')
                 if image_url:
                     attachments.append({"type": "image", "url": image_url})
@@ -679,7 +690,7 @@ class InteractiveTester:
                         "user_ids": mentions.get("user_ids", []),
                     })
                 if attachments:
-                    response["attachments"] = attachments
+                    response["attachments"] = localize_attachments(attachments)
                 tester.message_responses.append(response)
                 notify_bot_reply(msg_text)
                 return True  # Return True to indicate success
@@ -707,11 +718,11 @@ class InteractiveTester:
                     if is_local and not os.path.isabs(image_url):
                         resolved_url = os.path.join(tester.bot_dir, image_url)
                     
-                    response["attachments"] = [{
+                    response["attachments"] = localize_attachments([{
                         "type": "image",
                         "url": resolved_url,
                         "is_local_file": is_local   # Flag for GUI to load directly vs download
-                    }]
+                    }])
                     print(f"[CAPTURE DEBUG] Image message captured: url_len={len(resolved_url)}, is_local={is_local}")
                 else:
                     print(f"[CAPTURE DEBUG] Message captured (no image)")
@@ -728,9 +739,14 @@ class InteractiveTester:
         
         def fake_requests_post(url, *args, **kwargs):
             """Intercept GroupMe API calls (as fallback if they somehow get through)."""
-            # Intercept GroupMe bot message sends
-            if "api.groupme.com/v3/bots/post" in url:
+            is_user_message = (
+                url.startswith("https://api.groupme.com/v3/groups/")
+                and url.endswith("/messages")
+            )
+            if "api.groupme.com/v3/bots/post" in url or is_user_message:
                 payload = kwargs.get('json') or {}
+                if is_user_message:
+                    payload = payload.get("message") or {}
                 msg_text = payload.get('text', '') or ''
 
                 # Capture startup message if it hasn't been captured yet
@@ -744,11 +760,11 @@ class InteractiveTester:
                 response = {"text": msg_text}
                 raw_attachments = payload.get('attachments') or []
                 if raw_attachments:
-                    response["attachments"] = raw_attachments
+                    response["attachments"] = localize_attachments(raw_attachments)
                 tester.message_responses.append(response)
 
                 class FakeResponse:
-                    status_code = 202
+                    status_code = 201 if is_user_message else 202
                     text = '{"response": {}}'
                     def json(self):
                         return {"response": {}}
@@ -756,8 +772,8 @@ class InteractiveTester:
                         pass
                 return FakeResponse()
 
-            # Intercept GroupMe bot profile update endpoint (used by set_bot_name/set_bot_avatar).
-            if "api.groupme.com/v3/bots/" in url:
+            # Both transport modes use these adapters for profile updates.
+            if "api.groupme.com/v3/bots/" in url or "api.groupme.com/v3/users/update" in url:
                 class FakeBotUpdateResponse:
                     status_code = 200
                     text = '{"response": {}}'

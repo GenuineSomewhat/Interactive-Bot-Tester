@@ -63,3 +63,11 @@ Offline regression checks:
 ```bash
 python -m unittest discover -s testing -p test_expressive_profile.py
 ```
+
+## User-bot transport compatibility
+
+GroupMe user-account message sends and `/users/update` profile changes are
+captured locally, just like webhook-bot sends. GIF avatars still animate.
+Clanker suppresses its live Faye listener when the tester sets `TESTING_MODE=1`.
+Restart the tester and reload the bot after updating both repositories; rebuild
+packaged executables to include these changes.
