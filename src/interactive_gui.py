@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from interactive_test import InteractiveTester
 
 try:
-    from PIL import Image, ImageTk, ImageDraw
+    from PIL import Image, ImageTk, ImageDraw, ImageSequence
     HAS_PIL = True
 except ImportError:
     HAS_PIL = False
@@ -100,6 +100,12 @@ class BotTestTab:
         self.bot_display_name = "ClankBot"
         self.terminal_buffer = []  # Per-tab terminal history
         self.photo_images = []  # Store image references to prevent garbage collection
+        self._profile_labels = []
+        self._profile_frames = []
+        self._profile_delays = []
+        self._profile_path = None
+        self._profile_job = None
+        self._profile_index = 0
         self.tab_number = tab_number
         
         # Tab-specific terminal widget
@@ -395,9 +401,85 @@ class BotTestTab:
     def _color_to_hex(self, rgb_tuple):
         """Convert RGB tuple to hex color."""
         return '#{:02x}{:02x}{:02x}'.format(rgb_tuple[0], rgb_tuple[1], rgb_tuple[2])
+
+    def _stop_profile_animation(self):
+        if self._profile_job is not None:
+            self.parent_gui.root.after_cancel(self._profile_job)
+            self._profile_job = None
+
+    def _show_profile_frame(self):
+        self._profile_labels = [label for label in self._profile_labels if label.winfo_exists()]
+        for label in self._profile_labels:
+            label.configure(image=self._profile_frames[self._profile_index])
+
+    def _advance_profile_frame(self):
+        self._profile_job = None
+        if not self._profile_frames:
+            return
+        self._profile_index = (self._profile_index + 1) % len(self._profile_frames)
+        self._show_profile_frame()
+        if self._profile_labels:
+            self._profile_job = self.parent_gui.root.after(
+                self._profile_delays[self._profile_index], self._advance_profile_frame,
+            )
+
+    def _set_profile_image(self, image_path):
+        if image_path != self._profile_path:
+            frames = []
+            delays = []
+            with Image.open(image_path) as image:
+                for source in ImageSequence.Iterator(image):
+                    frame = source.convert("RGBA")
+                    frame.thumbnail((28, 28), Image.Resampling.LANCZOS)
+                    bordered = Image.new("RGB", (32, 32), (180, 180, 180))
+                    bordered.paste(Image.new("RGB", (28, 28), "white"), (2, 2))
+                    bordered.paste(frame, (2, 2), frame)
+                    frames.append(ImageTk.PhotoImage(bordered))
+                    delays.append(max(10, int(source.info.get("duration") or 100)))
+            self._stop_profile_animation()
+            self._profile_frames = frames
+            self._profile_delays = delays
+            self._profile_path = image_path
+            self._profile_index = 0
+        self._show_profile_frame()
+        if self._profile_job is None and len(self._profile_frames) > 1 and self._profile_labels:
+            self._profile_job = self.parent_gui.root.after(
+                self._profile_delays[self._profile_index], self._advance_profile_frame,
+            )
+
+    def display_bot_profile(self, image_path, add_header=True):
+        """Update all avatar headers on the Tk thread, optionally adding a new one."""
+        if not self.chat_frame.winfo_exists():
+            return
+        if not HAS_PIL:
+            self.display_message(f"{self.bot_display_name}: [profile: {image_path}]", is_bot=True)
+            return
+        if add_header:
+            bubble = tk.Frame(self.chat_frame, bg="#ffffff")
+            bubble.pack(fill=tk.X, padx=10, pady=5)
+            tk.Label(bubble, text="=" * 25, font=("Arial", 8), bg="#ffffff", fg="#888").pack()
+            content = tk.Frame(bubble, bg="#ffffff")
+            content.pack(fill=tk.X)
+            label = tk.Label(content, bg="#ffffff", bd=0)
+            label.pack(side=tk.LEFT, padx=(0, 8), pady=5)
+            self._profile_labels.append(label)
+            tk.Label(
+                content, text=f"{self.bot_display_name}:", font=("Arial", 10, "bold"), bg="#ffffff",
+            ).pack(side=tk.LEFT, pady=5)
+        try:
+            self._set_profile_image(image_path)
+        except (OSError, ValueError, tk.TclError) as exc:
+            print(f"[GUI ERROR] Could not display bot profile: {exc}")
+            self.display_message(f"[BOT PROFILE ERROR] {exc}", is_bot=True)
     
     def clear_display(self):
         """Clear the chat display."""
+        self._stop_profile_animation()
+        self._profile_labels = []
+        self._profile_frames = []
+        self._profile_delays = []
+        self._profile_path = None
+        self._profile_index = 0
         for widget in self.chat_frame.winfo_children():
             widget.destroy()
         self.photo_images = []  # Clear cached images
@@ -790,6 +872,7 @@ class SimpleBotTesterGUI:
         
         if 0 <= tab_index < len(self.tabs):
             tab = self.tabs[tab_index]
+            tab.clear_display()
             self.notebook.forget(tab_index)
             self.tabs.pop(tab_index)
             
@@ -823,6 +906,7 @@ class SimpleBotTesterGUI:
         
         if 0 <= tab_index < len(self.tabs):
             tab = self.tabs[tab_index]
+            tab.clear_display()
             self.notebook.forget(tab_index)
             self.tabs.pop(tab_index)
             
@@ -1033,6 +1117,7 @@ class SimpleBotTesterGUI:
         if not self.current_tab or not self.current_tab.tester:
             messagebox.showwarning("Bot Not Loaded", "Please load a bot first.")
             return
+        target_tab = self.current_tab
         
         text = self.input_field.get().strip()
         if not text:
@@ -1063,8 +1148,8 @@ class SimpleBotTesterGUI:
                 
                 # Handle attachments
                 attachments = []
-                if self.current_tab.attached_image_path:
-                    image_path = self.current_tab.attached_image_path
+                if target_tab.attached_image_path:
+                    image_path = target_tab.attached_image_path
                     # Create attachment dict - use mock URL with file path for testing
                     attachments = [{
                         "type": "image",
@@ -1076,30 +1161,30 @@ class SimpleBotTesterGUI:
                 # Use appropriate test method based on settings
                 if error_code:
                     error_map = {409: "Conflict", 404: "Not Found", 503: "Service Unavailable", 429: "Too Many Requests"}
-                    responses = self.current_tab.tester.test_message_error(text, error_code=error_code, error_msg=error_map.get(error_code, "Error"))
+                    responses = target_tab.tester.test_message_error(text, error_code=error_code, error_msg=error_map.get(error_code, "Error"))
                 elif attachments:
-                    responses = self.current_tab.tester.test_message_with_attachments(text, attachments, user_role=user_role)
+                    responses = target_tab.tester.test_message_with_attachments(text, attachments, user_role=user_role)
                 else:
-                    responses = self.current_tab.tester.test_message(text, user_role=user_role)
+                    responses = target_tab.tester.test_message(text, user_role=user_role)
                 
                 print(f"[TEST DEBUG] test_message() returned {len(responses)} responses")
 
                 # Keep GUI bot label synced to runtime name changes (e.g. !botname / !resetname).
-                live_name = getattr(self.current_tab.tester, "bot_display_name", "")
-                if live_name and live_name != self.current_tab.bot_display_name:
-                    self.current_tab.bot_display_name = live_name
-                    self.root.after(0, lambda: self.status_label.config(text=f"Bot loaded: {live_name}"))
+                live_name = getattr(target_tab.tester, "bot_display_name", "")
+                if live_name and live_name != target_tab.bot_display_name:
+                    target_tab.bot_display_name = live_name
+                    if self.current_tab is target_tab:
+                        self.root.after(0, lambda: self.status_label.config(text=f"Bot loaded: {live_name}"))
                 
                 # Get active skin PFP for display
-                bot_pfp = self.current_tab.tester.get_active_skin_pfp()
+                bot_pfp = target_tab.tester.get_active_skin_pfp()
+                if bot_pfp is not None:
+                    self.root.after(0, target_tab.display_bot_profile, bot_pfp, bool(responses))
                 
                 # Display messages with their attachments from returned responses
                 if responses:
                     print(f"[TEST DEBUG] Processing {len(responses)} messages")
                     print(f"[TEST DEBUG] Bot PFP: {bot_pfp}")
-                    
-                    # Display PFP with header only once, before first message
-                    pfp_displayed = False
                     
                     for i, msg_resp in enumerate(responses, 1):
                         print(f"[TEST DEBUG] Message {i}: type={type(msg_resp)}, keys={list(msg_resp.keys()) if isinstance(msg_resp, dict) else 'N/A'}")
@@ -1109,50 +1194,13 @@ class SimpleBotTesterGUI:
                             mention_hit = self._is_viewer_mentioned(attachments)
                             display_text = self._format_bot_message_text(msg_text, attachments)
                             
-                            # Create bot message bubble with PFP header on first message
-                            if not pfp_displayed and bot_pfp is not None:
-                                print(f"[TEST DEBUG] Displaying bot PFP: {bot_pfp}")
-                                # Create bubble with PFP
-                                bubble_frame = tk.Frame(self.current_tab.chat_frame, bg="#ffffff")
-                                bubble_frame.pack(fill=tk.X, padx=10, pady=5)
-                                
-                                # Top divider
-                                header_label = tk.Label(bubble_frame, text="=" * 25, font=("Arial", 8), bg="#ffffff", fg="#888")
-                                header_label.pack()
-                                
-                                # PFP + Name in bubble
-                                content_frame = tk.Frame(bubble_frame, bg="#ffffff")
-                                content_frame.pack(fill=tk.X)
-                                
-                                # Load and display PFP
-                                try:
-                                    pfp_image = Image.open(bot_pfp)
-                                    pfp_image.thumbnail((28, 28), Image.Resampling.LANCZOS)
-                                    
-                                    # Add border
-                                    border_image = Image.new('RGB', (32, 32), (180, 180, 180))
-                                    border_image.paste(pfp_image, (2, 2))
-                                    
-                                    photo = ImageTk.PhotoImage(border_image)
-                                    self.current_tab.photo_images.append(photo)
-                                    
-                                    pfp_label = tk.Label(content_frame, image=photo, bg="#ffffff", bd=0)
-                                    pfp_label.pack(side=tk.LEFT, padx=(0, 8), pady=5)
-                                except:
-                                    print("[DEBUG] Could not load PFP")
-                                
-                                name_label = tk.Label(content_frame, text=f"{self.current_tab.bot_display_name}:", font=("Arial", 10, "bold"), bg="#ffffff")
-                                name_label.pack(side=tk.LEFT, pady=5)
-                                
-                                pfp_displayed = True
-                            
                             # Display text content in bubble
                             if display_text:
                                 print(f"[TEST DEBUG] Displaying text for message {i}")
-                                self.current_tab.display_message(f"{display_text}", is_bot=True, mention_hit=mention_hit)
+                                target_tab.display_message(f"{display_text}", is_bot=True, mention_hit=mention_hit)
 
                             if mention_hit:
-                                self.current_tab.display_message("[INFO] Mention alert: this message includes your user ID.", is_bot=True)
+                                target_tab.display_message("[INFO] Mention alert: this message includes your user ID.", is_bot=True)
                                 self.root.after(0, self.root.bell)
                             
                             # Display image if present (from attachments)
@@ -1175,7 +1223,7 @@ class SimpleBotTesterGUI:
                                         viewer_id = self._resolve_viewer_user_id() or "(unset)"
                                         mention_status = "(you were mentioned)" if mention_hit else "(not for your viewer id)"
                                         print(f"[TEST DEBUG] Displaying mentions: {user_ids} / viewer={viewer_id}")
-                                        self.current_tab.display_message(
+                                        target_tab.display_message(
                                             f"\U0001F4CC Mentions ({len(user_ids)}): {', '.join(str(u) for u in user_ids)} | viewer={viewer_id} {mention_status}",
                                             is_bot=True
                                         )
@@ -1183,27 +1231,30 @@ class SimpleBotTesterGUI:
                                 print(f"[TEST DEBUG] Message {i} has no attachments")
                         else:
                             # Fallback for non-dict responses
-                            self.current_tab.display_message(f"{msg_resp}", is_bot=True)
+                            target_tab.display_message(f"{msg_resp}", is_bot=True)
                     
                     # Add bottom divider after all messages
                     if bot_pfp is not None:
-                        divider_frame = tk.Frame(self.current_tab.chat_frame, bg="#ffffff")
+                        divider_frame = tk.Frame(target_tab.chat_frame, bg="#ffffff")
                         divider_frame.pack(fill=tk.X, padx=10, pady=5)
                         divider_label = tk.Label(divider_frame, text="-" * 25, font=("Arial", 8), bg="#ffffff", fg="#888")
                         divider_label.pack()
                 else:
                     print(f"[TEST DEBUG] No responses returned!")
-                    self.current_tab.display_message("(no response)", is_bot=True)
+                    target_tab.display_message("(no response)", is_bot=True)
                 print(f"[TEST DEBUG] Finished displaying all messages")
                 
                 # Auto-clear attachment after successful send
-                if self.current_tab.attached_image_path:
-                    self.clear_attachment()
+                if target_tab.attached_image_path:
+                    if self.current_tab is target_tab:
+                        self.clear_attachment()
+                    else:
+                        target_tab.attached_image_path = None
             except Exception as e:
                 print(f"[TEST ERROR] {e}")
                 import traceback
                 traceback.print_exc()
-                self.current_tab.display_message(f"[ERROR] {e}", is_bot=True)
+                target_tab.display_message(f"[ERROR] {e}", is_bot=True)
         
         thread = Thread(target=test, daemon=True)
         thread.start()

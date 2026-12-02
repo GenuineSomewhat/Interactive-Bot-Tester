@@ -43,3 +43,23 @@
 - `src/interactive_gui.py` - Complete rewrite with tab support and class-based tab management
 - `run_gui.bat` - Updated to accept command-line arguments
 - `run_gui.sh` - Updated to accept command-line arguments
+
+## Expressive Guy profile support
+
+Captured text, image, and audio replies call the bot's optional
+`_notify_addon_reply` hook, so Expressive Guy can render and update its profile
+without real GroupMe credentials. Raw API captures leave notification to the
+bot's own send path to avoid firing the hook twice.
+
+GIF profile pictures play using their stored frame delays. Each tab updates
+its existing avatar headers together; clearing or closing the tab stops its
+animation timer. Profile widgets and frame updates run on the Tk main thread.
+
+Restart the tester after updating these source files, then reload the bot.
+Packaged executables must be rebuilt to include the changes.
+
+Offline regression checks:
+
+```bash
+python -m unittest discover -s testing -p test_expressive_profile.py
+```

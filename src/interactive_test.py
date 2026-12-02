@@ -653,6 +653,14 @@ class InteractiveTester:
         tester = self  # Closure capture
         original_post = requests.post  # Save original for non-GroupMe calls
         original_get = requests.get   # Save original for non-local URL fetches
+
+        def notify_bot_reply(msg_text):
+            callback = getattr(tester.bot_module, "_notify_addon_reply", None)
+            if callable(callback):
+                try:
+                    callback(msg_text)
+                except Exception:
+                    _logger.error("Bot reply hook failed after the reply was captured", exc_info=True)
         
         def capture_message(msg_text, **kwargs):
             """Capture text messages."""
@@ -673,6 +681,7 @@ class InteractiveTester:
                 if attachments:
                     response["attachments"] = attachments
                 tester.message_responses.append(response)
+                notify_bot_reply(msg_text)
                 return True  # Return True to indicate success
             except Exception as e:
                 print("[CAPTURE ERROR]:", str(e))
@@ -708,6 +717,7 @@ class InteractiveTester:
                     print(f"[CAPTURE DEBUG] Message captured (no image)")
                 tester.message_responses.append(response)
                 print(f"[CAPTURE DEBUG] Total responses: {len(tester.message_responses)}")
+                notify_bot_reply(msg_text)
                 # Return True immediately - prevents rest of bot code from running
                 return True
             except Exception as e:
@@ -1052,6 +1062,7 @@ class InteractiveTester:
                             "peaks": peaks
                         }]
                         tester.message_responses.append(response)
+                        notify_bot_reply(text)
                     
                     # Return True to indicate success
                     return True
